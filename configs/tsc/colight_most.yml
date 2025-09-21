@@ -1,0 +1,26 @@
+includes:
+  - configs/tsc/colight.yml
+
+trainer:
+  action_interval: 5
+  yellow_length: 2
+  steps: 3600
+  episodes: 280   # ≈1.0e6 steps (fairness setting)
+
+model:
+  train_model: True
+  test_model: True
+  load_model: False
+  graphic: True   # Enable SUMO net.xml graph parsing for CoLight GNN on MoST
+  epsilon: 0.8
+  epsilon_decay: 0.9995
+  epsilon_min: 0.05
+  # reward objective options: queue | delay | hybrid
+  objective: queue
+  # optional tuning (leave default for fairness replication of legacy queue-based reward)
+  queue_scale: 12
+  hybrid_alpha: 0.7
+
+logger:
+  save_model: True
+  save_rate: 28

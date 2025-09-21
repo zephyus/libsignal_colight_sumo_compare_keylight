@@ -1,0 +1,14 @@
+[BATCH] Running tag=200 episodes=1 steps=300
+[BATCH] FAILED tag=200
+[BATCH] Done tag=200
+[BATCH] Running tag=200 episodes=1 steps=120
+[BATCH] FAILED tag=200
+[BATCH] Done tag=200
+[BATCH] Running tag=200 episodes=1 steps=120
+[BATCH] FAILED tag=200
+[BATCH] Done tag=200
+[BATCH] Running tag=200 episodes=1 steps=60
+[BATCH] FAILED tag=200
+[BATCH] Done tag=200
+[BATCH] Running tag=200 episodes=1 steps=60
+[BATCH] Done tag=200

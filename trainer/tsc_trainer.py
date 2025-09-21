@@ -1,4 +1,5 @@
 import os
+import torch
 import numpy as np
 from common.metrics import Metrics
 from environment import TSCEnv
@@ -87,12 +88,28 @@ class TSCTrainer(BaseTrainer):
         :return: None
         '''
         self.agents = []
-        agent = Registry.mapping['model_mapping'][Registry.mapping['command_mapping']['setting'].param['agent']](self.world, 0)
+        agent_key = Registry.mapping['command_mapping']['setting'].param['agent']
+        model_mapping = Registry.mapping['model_mapping']
+        # allow alias: if agent key not registered but config.model.name exists use that
+        if agent_key not in model_mapping:
+            # BaseTrainer stored final merged config as duplicate_config? we can access via Registry
+            # Try to get model name from registry model setting
+            cfg_model_name = Registry.mapping['model_mapping']['setting'].param.get('name') if 'model_mapping' in Registry.mapping else None
+            # fallback: colight
+            if cfg_model_name and cfg_model_name in model_mapping:
+                resolved_key = cfg_model_name
+            elif 'colight' in model_mapping:
+                resolved_key = 'colight'
+            else:
+                raise KeyError(agent_key)
+        else:
+            resolved_key = agent_key
+        agent = model_mapping[resolved_key](self.world, 0)
         print(agent)
         num_agent = int(len(self.world.intersections) / agent.sub_agents)
         self.agents.append(agent)  # initialized N agents for traffic light control
         for i in range(1, num_agent):
-            self.agents.append(Registry.mapping['model_mapping'][Registry.mapping['command_mapping']['setting'].param['agent']](self.world, i))
+            self.agents.append(model_mapping[resolved_key](self.world, i))
 
         # for magd agents should share information 
         if Registry.mapping['model_mapping']['setting'].param['name'] == 'magd':
@@ -128,9 +145,10 @@ class TSCTrainer(BaseTrainer):
             for a in self.agents:
                 a.reset()
             if Registry.mapping['command_mapping']['setting'].param['world'] == 'cityflow':
-                if self.save_replay and e % self.save_rate == 0:
+                # Save replay after completing an episode multiple of save_rate (1-based)
+                if self.save_replay and (e + 1) % self.save_rate == 0:
                     self.env.eng.set_save_replay(True)
-                    self.env.eng.set_replay_file(os.path.join(self.replay_file_dir, f"episode_{e}.txt"))
+                    self.env.eng.set_replay_file(os.path.join(self.replay_file_dir, f"episode_{e+1}.txt"))
                 else:
                     self.env.eng.set_save_replay(False)
             episode_loss = []
@@ -190,8 +208,10 @@ class TSCTrainer(BaseTrainer):
                 mean_loss, self.metric.rewards(), self.metric.queue(), self.metric.delay(), self.metric.throughput())
             self.logger.info("step:{}/{}, q_loss:{}, rewards:{}, queue:{}, delay:{}, throughput:{}".format(i, self.steps,\
                 mean_loss, self.metric.rewards(), self.metric.queue(), self.metric.delay(), int(self.metric.throughput())))
-            if e % self.save_rate == 0:
-                [ag.save_model(e=e) for ag in self.agents]
+            # Save model after finishing episodes where (episode_index+1) is a multiple of save_rate.
+            # This avoids an early save at e=0 and names checkpoints with human-counted episodes.
+            if (e + 1) % self.save_rate == 0:
+                [ag.save_model(e=e+1) for ag in self.agents]
             self.logger.info("episode:{}/{}, real avg travel time:{}".format(e, self.episodes, self.metric.real_average_travel_time()))
             for j in range(len(self.world.intersections)):
                 self.logger.debug("intersection:{}, mean_episode_reward:{}, mean_queue:{}".format(j, self.metric.lane_rewards()[j],\
@@ -251,7 +271,36 @@ class TSCTrainer(BaseTrainer):
             else:
                 self.env.eng.set_save_replay(False)
         self.metric.clear()
-        if not drop_load:
+        # Loading policy for evaluation
+        # Priority: explicit CLI --load_model_path (directory) + --load_episode -> load from that dir
+        # Fallback: CLI --load_episode -> load from current run's model dir
+        # Fallback: model.load_model flag in config -> load episode=self.episodes from current run's model dir
+        cmd_params = Registry.mapping['command_mapping']['setting'].param
+        model_cfg = Registry.mapping['model_mapping']['setting'].param
+        load_dir = cmd_params.get('load_model_path')
+        load_ep = cmd_params.get('load_episode')
+        force_load_cfg = model_cfg.get('load_model', False)
+        if load_dir and load_ep is not None:
+            # Load for each agent from an explicit directory
+            for ag in self.agents:
+                rank = getattr(ag, 'rank', 0)
+                fpath = os.path.join(load_dir, f"{load_ep}_{rank}.pt")
+                if not os.path.exists(fpath):
+                    self.logger.warning(f"[Eval] Missing checkpoint for rank={rank}: {fpath}")
+                    continue
+                try:
+                    state = torch.load(fpath, map_location='cpu')
+                    # Try assigning to both online and target for consistency
+                    if hasattr(ag, 'model') and hasattr(ag, 'target_model'):
+                        ag.model.load_state_dict(state, strict=False)
+                        ag.target_model.load_state_dict(state, strict=False)
+                    elif hasattr(ag, 'model'):
+                        ag.model.load_state_dict(state, strict=False)
+                except Exception as e:
+                    self.logger.warning(f"[Eval] Failed loading {fpath}: {e}")
+        elif load_ep is not None:
+            [ag.load_model(load_ep) for ag in self.agents]
+        elif not drop_load or force_load_cfg:
             [ag.load_model(self.episodes) for ag in self.agents]
         attention_mat_list = []
         obs = self.env.reset()

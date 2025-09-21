@@ -25,8 +25,8 @@ trainer:
   steps: 3600
   test_steps: 3600
   yellow_length: 5
-  action_interval: 10
-  episodes: 200
+  action_interval: 10 
+  episodes: 20  # reduced from 200 for baseline smoke test
   update_model_rate: 1
   update_target_rate: 10
   test_when_train: True
@@ -55,7 +55,7 @@ logger:
   replay_dir: "replay/"
   model_dir: "model/"
   data_dir: "dataset/"
-  save_model: True
+  save_model: False   # disable model saving to reduce disk usage
   save_rate: 5
   attention: False
 

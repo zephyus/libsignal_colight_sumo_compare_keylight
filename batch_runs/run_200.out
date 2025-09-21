@@ -1,0 +1,16 @@
+[AutoDetect] Setting world -> sumo for network 'sumo_most'
+[Runner] Overriding episodes -> 1
+[Runner] Overriding steps -> 60
+building world...
+[WorldSUMO] SUMO CMD: /usr/share/sumo/bin/sumo -c data/raw_data/most/most.sumocfg --seed 0 --no-warnings
+[WorldSUMO] Net exists: True data/raw_data/most/in/most.net.xml
+[WorldSUMO] Route exists: True data/raw_data/most/in/most_200.rou.xml
+[WorldSUMO] (Head snippet) flowTagsFirst40=38
+Connection ID most_real_net
+[CoLight] Fallback graph constructed (self-loops only).
+<agent.colight.CoLightAgent object at 0x7b756c4a56a0>
+2025-09-09 07:47:57 (INFO): step:60/60, q_loss:0, rewards:-5.100000063578288, queue:0.09523809523809523, delay:0.01317404139609564, throughput:0
+2025-09-09 07:47:57 (INFO): episode:0/1, real avg travel time:0
+2025-09-09 07:48:17 (INFO): Test step:0/1, travel time :1874.5263157894738, rewards:-530.8550347222222, queue:6.31140873015873, delay:0.2947081066313244, throughput:38
+2025-09-09 07:48:37 (INFO): Final Travel Time is 1874.5263, mean rewards: -530.8550, queue: 6.3114, delay: 0.2947, throughput: 38
+2025-09-09 07:48:37 (INFO): Total time taken: 40.00582718849182

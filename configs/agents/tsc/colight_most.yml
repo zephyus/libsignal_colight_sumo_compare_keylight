@@ -1,0 +1,6 @@
+includes:
+  - configs/tsc/colight_most.yml
+
+# Alias wrapper so CLI -a colight_most works. The actual model remains 'colight'.
+model:
+  name: colight

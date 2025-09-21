@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "file": "most_200.rou.xml",
+      "sha256": "c4f0d59816efdc3234dd2e28310d77f9d19b2fcb645dac6b9dbc382649250bdb"
+    },
+    {
+      "file": "most_240.rou.xml",
+      "sha256": "c4f0d59816efdc3234dd2e28310d77f9d19b2fcb645dac6b9dbc382649250bdb"
+    }
+  ],
+  "flow_rate": 325,
+  "seed": 12,
+  "variants": [
+    "200",
+    "240"
+  ]
+}

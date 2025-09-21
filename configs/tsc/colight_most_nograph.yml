@@ -1,0 +1,21 @@
+includes:
+- configs/tsc/colight.yml
+logger:
+  save_model: true
+  save_rate: 2
+model:
+  epsilon: 0.8
+  epsilon_decay: 0.9995
+  epsilon_min: 0.05
+  graphic: false
+  hybrid_alpha: 0.7
+  load_model: false
+  objective: queue
+  queue_scale: 12
+  test_model: true
+  train_model: true
+trainer:
+  action_interval: 5
+  episodes: 280
+  steps: 3600
+  yellow_length: 2

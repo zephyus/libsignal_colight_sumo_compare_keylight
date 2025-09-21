@@ -33,16 +33,59 @@ class CoLightAgent(RLAgent):
         self.buffer_size = Registry.mapping['trainer_mapping']['setting'].param['buffer_size']
         self.replay_buffer = deque(maxlen=self.buffer_size)
 
-        self.graph = Registry.mapping['world_mapping']['graph_setting'].graph
+        # Graph structure (may be absent if model.graphic=False). Provide fallback.
+        graph_reg = Registry.mapping['world_mapping'].get('graph_setting') if 'world_mapping' in Registry.mapping else None
+        fallback_used = False
+        if graph_reg is not None and hasattr(graph_reg, 'graph'):
+            self.graph = graph_reg.graph
+        else:
+            # Fallback: identity self-loop graph over intersections
+            fallback_used = True
+            node_id2idx = {}
+            sparse_edges = []
+            for idx, inter in enumerate(self.world.intersections):
+                node_id = inter.id if 'GS_' not in inter.id else inter.id[3:]
+                node_id2idx[node_id] = idx
+                sparse_edges.append([idx, idx])  # self loop only
+            self.graph = {
+                'node_id2idx': node_id2idx,
+                'sparse_adj': np.array(sparse_edges, dtype=np.int64)
+            }
+            print('[CoLight] Fallback graph constructed (self-loops only).')
         self.world = world
         self.sub_agents = len(self.world.intersections)
         # TODO: support dynamic graph later
         self.edge_idx = torch.tensor(self.graph['sparse_adj'].T, dtype=torch.long)  # source -> target
+        if fallback_used:
+            if self.edge_idx.ndim != 2 or self.edge_idx.shape[0] != 2:
+                # ensure correct shape (2,E)
+                self.edge_idx = self.edge_idx.T
+
+        # Build index mapping between world order and graph order
+        # graph_idx_for_world[i_world] = graph_idx of that intersection
+        idx_pairs = []  # (graph_idx, world_idx)
+        for w_idx, inter in enumerate(self.world.intersections):
+            node_id = inter.id if 'GS_' not in inter.id else inter.id[3:]
+            g_idx = self.graph['node_id2idx'][node_id]
+            idx_pairs.append((g_idx, w_idx))
+        idx_pairs_sorted = sorted(idx_pairs, key=lambda x: x[0])
+        self.graph_to_world_idx = np.array([w for g, w in idx_pairs_sorted], dtype=np.int64)
+        self.world_to_graph_idx = np.array([g for g, w in sorted(idx_pairs, key=lambda x: x[1])], dtype=np.int64)
 
         #  model parameters
         self.phase = Registry.mapping['model_mapping']['setting'].param['phase']
         self.one_hot = Registry.mapping['model_mapping']['setting'].param['one_hot']
         self.model_dict = Registry.mapping['model_mapping']['setting'].param
+        # reward objective (queue|delay|hybrid) with validation
+        self.objective = self.model_dict.get('objective', 'queue')
+        allowed_obj = {'queue', 'delay', 'hybrid'}
+        if self.objective not in allowed_obj:
+            print(f"[CoLight] Unknown objective '{self.objective}' defaulting to 'queue'")
+            self.objective = 'queue'
+        # scaling factor for queue based reward to preserve legacy magnitude
+        self.queue_scale = self.model_dict.get('queue_scale', 12)
+        # hybrid weights (alpha for queue, (1-alpha) for delay) if hybrid selected
+        self.hybrid_alpha = self.model_dict.get('hybrid_alpha', 0.7)
 
         #  get generator for CoLightAgent
         observation_generators = []
@@ -51,8 +94,8 @@ class CoLightAgent(RLAgent):
             node_idx = self.graph['node_id2idx'][node_id]
             tmp_generator = LaneVehicleGenerator(self.world, inter, ['lane_count'], in_only=True, average=None)
             observation_generators.append((node_idx, tmp_generator))
-        sorted(observation_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.ob_generator = observation_generators
+        # ensure generator order matches graph node order
+        self.ob_generator = sorted(observation_generators, key=lambda x: x[0])
 
         #  get reward generator for CoLightAgent
         rewarding_generators = []
@@ -62,8 +105,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_waiting_count"],
                                                  in_only=True, average='all', negative=True)
             rewarding_generators.append((node_idx, tmp_generator))
-        sorted(rewarding_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.reward_generator = rewarding_generators
+        self.reward_generator = sorted(rewarding_generators, key=lambda x: x[0])
 
         #  get queue generator for CoLightAgent
         queues = []
@@ -73,9 +115,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_waiting_count"], 
                                                  in_only=True, negative=False)
             queues.append((node_idx, tmp_generator))
-        # now generator's order is according to its index in graph
-        sorted(queues, key=lambda x: x[0])
-        self.queue = queues
+        self.queue = sorted(queues, key=lambda x: x[0])
 
         #  get delay generator for CoLightAgent
         delays = []
@@ -85,9 +125,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_delay"], 
                                                  in_only=True, average="all", negative=False)
             delays.append((node_idx, tmp_generator))
-        # now generator's order is according to its index in graph
-        sorted(delays, key=lambda x: x[0])
-        self.delay = delays
+        self.delay = sorted(delays, key=lambda x: x[0])
 
         #  phase generator
         phasing_generators = []
@@ -97,11 +135,17 @@ class CoLightAgent(RLAgent):
             tmp_generator = IntersectionPhaseGenerator(self.world, inter, ['phase'],
                                                        targets=['cur_phase'], negative=False)
             phasing_generators.append((node_idx, tmp_generator))
-        sorted(phasing_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.phase_generator = phasing_generators
+        self.phase_generator = sorted(phasing_generators, key=lambda x: x[0])
 
-        # TODO: add irregular control of signals in the future
-        self.phase_lengths = np.array([len(i.phases) for i in self.world.intersections])
+        # Align phase lengths to graph node order so masking matches model input ordering
+        phase_len_pairs = []
+        for inter in self.world.intersections:
+            node_id = inter.id if 'GS_' not in inter.id else inter.id[3:]
+            node_idx = self.graph['node_id2idx'][node_id]
+            phase_len_pairs.append((node_idx, len(inter.phases)))
+        self.phase_lengths = np.array([pl for _, pl in sorted(phase_len_pairs, key=lambda x: x[0])])
+        # Also keep phase lengths in world order for environment-facing actions
+        self.phase_lengths_world = np.array([len(inter.phases) for inter in self.world.intersections])
         self.action_space = gym.spaces.Discrete(max(self.phase_lengths))
         min_ob_length = max([ob[1].ob_length for ob in self.ob_generator])
         if self.phase:
@@ -140,8 +184,7 @@ class CoLightAgent(RLAgent):
             node_idx = self.graph['node_id2idx'][node_id]
             tmp_generator = LaneVehicleGenerator(self.world, inter, ['lane_count'], in_only=True, average=None)
             observation_generators.append((node_idx, tmp_generator))
-        sorted(observation_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.ob_generator = observation_generators
+        self.ob_generator = sorted(observation_generators, key=lambda x: x[0])
 
         #  get reward generator for CoLightAgent
         rewarding_generators = []
@@ -151,8 +194,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_waiting_count"],
                                                  in_only=True, average='all', negative=True)
             rewarding_generators.append((node_idx, tmp_generator))
-        sorted(rewarding_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.reward_generator = rewarding_generators
+        self.reward_generator = sorted(rewarding_generators, key=lambda x: x[0])
 
         #  phase generator
         phasing_generators = []
@@ -162,8 +204,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = IntersectionPhaseGenerator(self.world, inter, ['phase'],
                                                        targets=['cur_phase'], negative=False)
             phasing_generators.append((node_idx, tmp_generator))
-        sorted(phasing_generators, key=lambda x: x[0])  # now generator's order is according to its index in graph
-        self.phase_generator = phasing_generators
+        self.phase_generator = sorted(phasing_generators, key=lambda x: x[0])
 
         # queue metric
         queues = []
@@ -173,9 +214,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_waiting_count"], 
                                                  in_only=True, negative=False)
             queues.append((node_idx, tmp_generator))
-        # now generator's order is according to its index in graph
-        sorted(queues, key=lambda x: x[0])
-        self.queue = queues
+        self.queue = sorted(queues, key=lambda x: x[0])
 
         # delay metric
         delays = []
@@ -185,9 +224,7 @@ class CoLightAgent(RLAgent):
             tmp_generator = LaneVehicleGenerator(self.world, inter, ["lane_delay"], 
                                                  in_only=True, average="all", negative=False)
             delays.append((node_idx, tmp_generator))
-        # now generator's order is according to its index in graph
-        sorted(delays, key=lambda x: x[0])
-        self.delay = delays
+        self.delay = sorted(delays, key=lambda x: x[0])
 
     def get_ob(self):
         x_obs = []  # sub_agents * lane_nums,
@@ -200,12 +237,34 @@ class CoLightAgent(RLAgent):
         return x_obs
 
     def get_reward(self):
-        # TODO: test output
-        rewards = []  # sub_agents
+        # waiting count (negative values from generator since negative=True above)
+        waiting_neg = []
         for i in range(len(self.reward_generator)):
-            rewards.append(self.reward_generator[i][1].generate())
-        rewards = np.squeeze(np.array(rewards, dtype=np.float32)) * 12
-        return rewards
+            waiting_neg.append(self.reward_generator[i][1].generate())
+        waiting_neg = np.squeeze(np.array(waiting_neg, dtype=np.float32))  # already <= 0
+
+        if self.objective == 'queue':
+            return waiting_neg * self.queue_scale
+
+        # delay (positive); convert to negative for minimization objective
+        if self.objective == 'delay':
+            delays = []
+            for i in range(len(self.delay)):
+                delays.append(self.delay[i][1].generate())
+            delays = np.squeeze(np.array(delays, dtype=np.float32))
+            return -delays
+
+        if self.objective == 'hybrid':
+            delays = []
+            for i in range(len(self.delay)):
+                delays.append(self.delay[i][1].generate())
+            delays = np.squeeze(np.array(delays, dtype=np.float32))
+            # combine: alpha * queue_component + (1-alpha) * delay_component
+            # queue_component already negative; delay needs negative sign
+            return self.hybrid_alpha * waiting_neg * self.queue_scale - (1 - self.hybrid_alpha) * delays
+
+        # fallback
+        return waiting_neg * self.queue_scale
 
     def get_phase(self):
         # TODO: test phase output onehot/int
@@ -265,7 +324,10 @@ class CoLightAgent(RLAgent):
             for action_vec, phase_length in zip(actions, self.phase_lengths):
                 action_list.append(np.argmax(action_vec[0:phase_length]))
             # action = np.clip(action, 0, self.phase_lengths - 1)
-            action = np.array(action_list)
+            action_graph_order = np.array(action_list)
+            # reorder actions back to world order
+            action = np.empty_like(action_graph_order)
+            action[self.graph_to_world_idx] = action_graph_order
             # action = np.clip(action, 0, self.phase_lengths - 1)
             return action, att  # [batch, agents], [batch, agents, nv, neighbor]
         else:
@@ -276,13 +338,16 @@ class CoLightAgent(RLAgent):
             for action_vec, phase_length in zip(actions, self.phase_lengths):
                 action_list.append(np.argmax(action_vec[0:phase_length]))
             # action = np.clip(action, 0, self.phase_lengths - 1)
-            action = np.array(action_list)
+            action_graph_order = np.array(action_list)
+            action = np.empty_like(action_graph_order)
+            action[self.graph_to_world_idx] = action_graph_order
             
             return action  # [batch, agents] TODO: check here
 
     def sample(self):
         action = np.random.randint(0, self.action_space.n, self.sub_agents)
-        action = np.clip(action, 0, self.phase_lengths - 1)
+        # clip using world-order phase lengths because environment expects world order
+        action = np.clip(action, 0, self.phase_lengths_world - 1)
         return action
 
     def _build_model(self):

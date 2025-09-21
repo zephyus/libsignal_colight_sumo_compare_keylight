@@ -380,18 +380,46 @@ class World(object):
             sumo_cmd = [sumolib.checkBinary('sumo-gui')]
         else:
             sumo_cmd = [sumolib.checkBinary('sumo')]
+        # Build SUMO command. NOTE: '--no-warnings' is a flag (takes no value). Previous code appended a
+        # stringified boolean which likely shifted subsequent args and could prevent proper route loading.
         if not sumo_dict.get('combined_file'):
             sumo_cmd += ['-n', os.path.join(sumo_dict['dir'], sumo_dict['roadnetFile']),
-                         '-r', os.path.join(sumo_dict['dir'], sumo_dict['flowFile']),
-                         '--no-warnings', str(sumo_dict['no_warning'])]
+                         '-r', os.path.join(sumo_dict['dir'], sumo_dict['flowFile'])]
         else:
-            sumo_cmd += ['-c', os.path.join(sumo_dict['dir'], sumo_dict['combined_file']),
-                         '--no-warnings', str(sumo_dict['no_warning'])]
+            sumo_cmd += ['-c', os.path.join(sumo_dict['dir'], sumo_dict['combined_file'])]
+        # Propagate simulation random seed to SUMO if provided
+        # This improves microscopic reproducibility (depart times, lane change RNG, etc.)
+        if 'seed' in sumo_dict and sumo_dict['seed'] not in [None, '', -1]:
+            try:
+                sumo_cmd += ['--seed', str(int(sumo_dict['seed']))]
+            except Exception:
+                pass
+        if sumo_dict.get('no_warning') is True:
+            sumo_cmd.append('--no-warnings')
         self.net = os.path.join(sumo_dict['dir'], sumo_dict['roadnetFile'])
         self.route = os.path.join(sumo_dict['dir'], sumo_dict['flowFile'])
         self.sumo_cmd = sumo_cmd
         self.warning = sumo_dict['no_warning']
         print("building world...")
+        # Debug: print command & file existence to diagnose zero-vehicle issue.
+        try:
+            print('[WorldSUMO] SUMO CMD:', ' '.join(sumo_cmd))
+            net_path = os.path.join(sumo_dict['dir'], sumo_dict['roadnetFile'])
+            route_path = os.path.join(sumo_dict['dir'], sumo_dict['flowFile'])
+            print('[WorldSUMO] Net exists:', os.path.exists(net_path), net_path)
+            print('[WorldSUMO] Route exists:', os.path.exists(route_path), route_path)
+            if os.path.exists(route_path) and route_path.endswith('.rou.xml'):
+                # Quick sanity: count <flow> tags in first ~40 lines without risking StopIteration
+                flow_count = 0
+                with open(route_path, 'r') as rf:
+                    for i, line in enumerate(rf):
+                        if '<flow' in line:
+                            flow_count += 1
+                        if i >= 39:
+                            break
+                print(f'[WorldSUMO] (Head snippet) flowTagsFirst40={flow_count}')
+        except Exception as e:
+            print('[WorldSUMO] Debug print failed:', e)
         self.connection_name = sumo_dict['name']
         self.map = sumo_dict['roadnetFile'].split('/')[-1].split('.')[0]
         
